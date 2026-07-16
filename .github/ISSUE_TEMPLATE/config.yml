@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/KarlesP/azure-landing-zones-terraform/security/advisories/new
+    about: Report privately — never in a public issue.
+  - name: Azure Landing Zones (upstream) questions
+    url: https://azure.github.io/Azure-Landing-Zones/
+    about: Questions about ALZ concepts, the AVM modules, or the policy library itself belong upstream.

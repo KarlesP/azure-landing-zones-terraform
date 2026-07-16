@@ -1,0 +1,67 @@
+name: Bug report
+description: Something broke — a stage failed, a script errored, a validation misfired
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Never paste real tenant IDs, subscription IDs, storage-account names, or tokens.** Redact to `00000000-…` / `<sa-name>`. Security issues go to [private reporting](https://github.com/KarlesP/azure-landing-zones-terraform/security/advisories/new), not here.
+  - type: dropdown
+    id: driver
+    attributes:
+      label: Driver
+      options:
+        - GitHub workflow
+        - bash script
+        - PowerShell script
+    validations:
+      required: true
+  - type: dropdown
+    id: phase
+    attributes:
+      label: Where it failed
+      options:
+        - bootstrap / wiring
+        - preflight
+        - "stage: 10_management"
+        - "stage: 20_core"
+        - "stage: 30_connectivity"
+        - workload
+        - destroy
+        - downgrade-privileges
+        - drift / PR plan
+        - other
+    validations:
+      required: true
+  - type: dropdown
+    id: scenario
+    attributes:
+      label: Scenario
+      description: See README → Supported scenarios
+      options:
+        - "1 — own tenant, Owner SP"
+        - "2 — reduced privileges (APPLY_REQUIRE_ROLE / REQUIRED_ROOT_ROLES)"
+        - "3 — pre-created subscriptions / custom naming"
+        - "4 — updating an existing deployment"
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: terraform version · pinned library ref (lib/alz_library_metadata.json) · module pins
+      placeholder: "terraform 1.12.2 · platform/alz 2026.04.2 · avm-ptn-alz 0.21.0"
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened vs what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted error output
+      description: The failing step's output — quoted exactly, secrets/IDs redacted
+      render: text
