@@ -1,0 +1,72 @@
+name: Bootstrap tenant wiring
+
+# 1-to-1 wrapper around scripts/bootstrap/bash/bootstrap-wiring.sh — same
+# parameters, and ALL validation lives in the script so local and CI runs
+# fail with identical messages. The only workflow-specific checks are the
+# things a runner alone can know: are the secrets configured at all.
+#
+#   BOOTSTRAP_CLIENT_ID / BOOTSTRAP_CLIENT_SECRET / BOOTSTRAP_TENANT_ID
+#     SP with Graph Application.ReadWrite.All (admin-consented) and
+#     User Access Administrator at root '/'
+#     (verify_only mode: any SP that can READ Entra + role assignments)
+#   GH_ADMIN_TOKEN
+#     fine-grained PAT: Secrets RW, Variables RW, Environments RW, Administration RW
+#
+# Delete the BOOTSTRAP_* secrets (and revoke the SP secret) once wired —
+# day-to-day deploys use only the OIDC identities this creates. Or run:
+#   scripts/bootstrap/bash/downgrade-privileges.sh --retire-bootstrap
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type 'bootstrap' to confirm wiring the target tenant"
+        required: true
+        type: string
+      verify_only:
+        description: "Verify hand-created identities only — create NOTHING in Azure (script --verify-only)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  bootstrap:
+    if: inputs.confirm == 'bootstrap'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # Runner-only concern: the script cannot distinguish an unset secret
+      # from an empty env var. Everything else is validated inside the script.
+      - name: Validate secrets are present
+        run: |
+          missing=""
+          [ -z "${{ secrets.BOOTSTRAP_CLIENT_ID }}" ]     && missing="$missing BOOTSTRAP_CLIENT_ID"
+          [ -z "${{ secrets.BOOTSTRAP_CLIENT_SECRET }}" ] && missing="$missing BOOTSTRAP_CLIENT_SECRET"
+          [ -z "${{ secrets.BOOTSTRAP_TENANT_ID }}" ]     && missing="$missing BOOTSTRAP_TENANT_ID"
+          [ -z "${{ secrets.GH_ADMIN_TOKEN }}" ]          && missing="$missing GH_ADMIN_TOKEN"
+          [ -n "$missing" ] && { echo "❌ missing secrets:$missing — see scripts/bootstrap/bash/bootstrap-sp.sh"; exit 1; }
+          echo "✅ all bootstrap secrets present"
+
+      - name: Azure login (bootstrap SP, secret-based)
+        run: |
+          az login --service-principal \
+            -u "${{ secrets.BOOTSTRAP_CLIENT_ID }}" \
+            -p "${{ secrets.BOOTSTRAP_CLIENT_SECRET }}" \
+            --tenant "${{ secrets.BOOTSTRAP_TENANT_ID }}" -o none
+
+      # The script validates BEFORE creating anything — root role, Graph
+      # access, gh repo reach, gh secret-write — with the same error
+      # messages a local run prints.
+      - name: Wire identities, roles, repo settings
+        env:
+          GH_TOKEN: ${{ secrets.GH_ADMIN_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -o pipefail # the tee must not mask a script failure
+          bash scripts/bootstrap/bash/bootstrap-wiring.sh \
+            ${{ inputs.verify_only && '--verify-only' || '' }} \
+            | tee -a "$GITHUB_STEP_SUMMARY"

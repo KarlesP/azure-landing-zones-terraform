@@ -1,0 +1,71 @@
+name: ALZ plan (PR validation + drift)
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "stages/**"
+      - "lib/**"
+      - ".github/**"
+  schedule:
+    # Weekly drift check — a non-empty plan means someone changed the
+    # platform outside Terraform (or a policy default moved under us).
+    - cron: "0 6 * * 1"
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  ARM_USE_OIDC: "true"
+  ARM_CLIENT_ID: ${{ secrets.AZURE_PLAN_CLIENT_ID }} # read-only plan identity
+  ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+jobs:
+  plan:
+    if: vars.DEPLOYMENTS_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Drift check skips 30_connectivity: it is opt-in and an undeployed
+        # stage always "drifts" (plan = create everything).
+        stage: ${{ fromJSON(github.event_name == 'schedule' && '["10_management","20_core"]' || '["10_management","20_core","30_connectivity"]') }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: State key
+        id: key
+        run: echo "key=alz.$(echo '${{ matrix.stage }}' | cut -d_ -f2-).tfstate" >> "$GITHUB_OUTPUT"
+
+      - uses: ./.github/actions/tf-setup
+        with:
+          client-id: ${{ secrets.AZURE_PLAN_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          state-rg: ${{ vars.STATE_RG }}
+          storage-account: ${{ vars.TF_SA_NAME }}
+          container: ${{ vars.CONTAINER_NAME }}
+          state-key: ${{ steps.key.outputs.key }}
+          location: ${{ vars.PRIMARY_LOCATION }}
+          tf-dir: stages/${{ matrix.stage }}
+          require-role: Reader,Owner,User Access Administrator
+
+      - name: Plan (read-only)
+        working-directory: stages/${{ matrix.stage }}
+        run: |
+          set +e
+          terraform plan -input=false -no-color -lock=false -detailed-exitcode \
+            -var-file=env/prod.tfvars -out=tfplan
+          code=$?
+          set -e
+          { echo "## ${{ matrix.stage }} — plan (exit $code)"; echo '```'
+            terraform show -no-color tfplan 2>/dev/null | tail -c 50000; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          [ "$code" -eq 1 ] && exit 1
+          if [ "$code" -eq 2 ] && [ "${{ github.event_name }}" = "schedule" ]; then
+            echo "::error::Drift detected in ${{ matrix.stage }} — plan is not empty. Review the run summary."
+            exit 1
+          fi
+          exit 0

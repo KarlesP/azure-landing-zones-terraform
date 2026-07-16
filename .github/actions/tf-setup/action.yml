@@ -1,0 +1,92 @@
+name: Terraform setup
+description: Azure OIDC login, state backend bootstrap, terraform init
+
+inputs:
+  client-id:
+    required: true
+  tenant-id:
+    required: true
+  subscription-id:
+    required: true
+  state-rg:
+    required: true
+  storage-account:
+    required: true
+  container:
+    required: true
+  state-key:
+    required: true
+  location:
+    required: true
+  tf-dir:
+    required: true
+  require-role:
+    required: false
+    default: ""
+    description: Comma list of root-scope roles; ANY match passes. Empty skips the check.
+
+runs:
+  using: composite
+  steps:
+    - name: Check repo configuration
+      shell: bash
+      run: |
+        missing=""
+        [ -z "${{ inputs.client-id }}" ]       && missing="$missing AZURE_PLAN_CLIENT_ID/AZURE_APPLY_CLIENT_ID(secret)"
+        [ -z "${{ inputs.tenant-id }}" ]       && missing="$missing AZURE_TENANT_ID(secret)"
+        [ -z "${{ inputs.subscription-id }}" ] && missing="$missing AZURE_SUBSCRIPTION_ID(secret)"
+        [ -z "${{ inputs.state-rg }}" ]        && missing="$missing STATE_RG(variable)"
+        [ -z "${{ inputs.storage-account }}" ] && missing="$missing TF_SA_NAME(variable)"
+        [ -z "${{ inputs.container }}" ]       && missing="$missing CONTAINER_NAME(variable)"
+        [ -z "${{ inputs.location }}" ]        && missing="$missing PRIMARY_LOCATION(variable)"
+        if [ -n "$missing" ]; then
+          {
+            echo "## ❌ Repository not configured"
+            echo ""
+            echo "Missing:$missing"
+            echo ""
+            echo "Run the bootstrap (scripts/bootstrap/README.md — bootstrap-wiring.sh wires these),"
+            echo "or set them under Settings -> Secrets and variables."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "Missing:$missing — see the run summary for setup instructions."
+          exit 1
+        fi
+
+    - uses: azure/login@v3
+      with:
+        client-id: ${{ inputs.client-id }}
+        tenant-id: ${{ inputs.tenant-id }}
+        subscription-id: ${{ inputs.subscription-id }}
+
+    # Fail fast on missing privileges — storage is NOT checked here because the
+    # next step creates the backend on first run (it would false-fail greenfield).
+    - name: Validate identity privileges
+      if: inputs.require-role != ''
+      shell: bash
+      run: |
+        set -o pipefail
+        bash checks/validate-identity.sh \
+          --require-role "${{ inputs.require-role }}" | tee -a "$GITHUB_STEP_SUMMARY"
+
+    - uses: hashicorp/setup-terraform@v4
+
+    - name: Ensure state backend exists
+      shell: bash
+      run: |
+        az group create -n "${{ inputs.state-rg }}" -l "${{ inputs.location }}" -o none
+        az storage account show -n "${{ inputs.storage-account }}" -g "${{ inputs.state-rg }}" -o none 2>/dev/null || \
+          az storage account create -n "${{ inputs.storage-account }}" -g "${{ inputs.state-rg }}" \
+            -l "${{ inputs.location }}" --sku Standard_LRS \
+            --min-tls-version TLS1_2 --allow-blob-public-access false -o none
+        az storage container create -n "${{ inputs.container }}" \
+          --account-name "${{ inputs.storage-account }}" -o none
+
+    - name: Terraform init
+      shell: bash
+      working-directory: ${{ inputs.tf-dir }}
+      run: |
+        terraform init -input=false \
+          -backend-config="resource_group_name=${{ inputs.state-rg }}" \
+          -backend-config="storage_account_name=${{ inputs.storage-account }}" \
+          -backend-config="container_name=${{ inputs.container }}" \
+          -backend-config="key=${{ inputs.state-key }}"

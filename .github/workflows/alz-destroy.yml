@@ -1,0 +1,57 @@
+name: ALZ multistage destroy
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type 'destroy' to confirm tearing down the landing zones"
+        required: true
+        type: string
+      include_connectivity:
+        description: "Also destroy stage 30 (hub networking) first"
+        required: false
+        type: boolean
+        default: false
+      include_workload:
+        description: "Also destroy the sample workload first (script --include-workload)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  id-token: write
+  contents: read
+
+# Reverse order of deploy — same as scripts/deploy/bash/alz-destroy.sh:
+# workload -> 30 -> 20 -> 10. Every destroy runs behind the 'alz' environment
+# gate via the shared _tf-stage.yml runner.
+
+jobs:
+  workload_destroy:
+    if: vars.DEPLOYMENTS_ENABLED == 'true' && inputs.confirm == 'destroy' && inputs.include_workload
+    uses: ./.github/workflows/_tf-stage.yml
+    secrets: inherit
+    with: { tf-dir: workloads/e2e, state-key: alz.workload-e2e.tfstate, label: workload-e2e, mode: destroy }
+
+  connectivity_destroy:
+    # always() so a skipped workload job (include_workload=false) doesn't skip us
+    if: always() && vars.DEPLOYMENTS_ENABLED == 'true' && inputs.confirm == 'destroy' && inputs.include_connectivity && needs.workload_destroy.result != 'failure'
+    needs: workload_destroy
+    uses: ./.github/workflows/_tf-stage.yml
+    secrets: inherit
+    with: { tf-dir: stages/30_connectivity, state-key: alz.connectivity.tfstate, label: connectivity, mode: destroy }
+
+  core_destroy:
+    # always() so skipped optional jobs don't skip us; any failure above stops the chain
+    if: always() && vars.DEPLOYMENTS_ENABLED == 'true' && inputs.confirm == 'destroy' && needs.connectivity_destroy.result != 'failure' && needs.workload_destroy.result != 'failure'
+    needs: [connectivity_destroy, workload_destroy]
+    uses: ./.github/workflows/_tf-stage.yml
+    secrets: inherit
+    with: { tf-dir: stages/20_core, state-key: alz.core.tfstate, label: core, mode: destroy }
+
+  management_destroy:
+    if: always() && vars.DEPLOYMENTS_ENABLED == 'true' && inputs.confirm == 'destroy' && needs.core_destroy.result == 'success'
+    needs: core_destroy
+    uses: ./.github/workflows/_tf-stage.yml
+    secrets: inherit
+    with: { tf-dir: stages/10_management, state-key: alz.management.tfstate, label: management, mode: destroy }

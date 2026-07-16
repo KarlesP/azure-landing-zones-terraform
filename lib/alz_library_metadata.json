@@ -1,0 +1,12 @@
+{
+  "name": "org_custom",
+  "display_name": "Org custom library",
+  "description": "Org-specific archetype and policy overrides, layered over the official platform/alz library declared in dependencies.",
+  "path": "",
+  "dependencies": [
+    {
+      "path": "platform/alz",
+      "ref": "2026.04.2"
+    }
+  ]
+}

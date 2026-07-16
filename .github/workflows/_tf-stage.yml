@@ -1,0 +1,99 @@
+name: tf-stage
+
+# Shared runner for every Terraform stage job. Called by alz-deploy.yml and
+# alz-destroy.yml — plan stages run read-only as the plan identity; apply and
+# destroy run as the apply identity behind the 'alz' environment gate. Plan
+# handoff goes through the state storage account (plans/<run_id>/), never
+# GitHub artifacts.
+
+on:
+  workflow_call:
+    inputs:
+      tf-dir:
+        required: true
+        type: string
+      state-key:
+        required: true
+        type: string
+      label: # blob name + summary heading
+        required: true
+        type: string
+      mode: # plan | apply | destroy
+        required: true
+        type: string
+
+env:
+  ARM_USE_OIDC: "true"
+  ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+jobs:
+  plan:
+    if: inputs.mode == 'plan'
+    runs-on: ubuntu-latest
+    env:
+      ARM_CLIENT_ID: ${{ secrets.AZURE_PLAN_CLIENT_ID }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/tf-setup
+        with:
+          client-id: ${{ secrets.AZURE_PLAN_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          state-rg: ${{ vars.STATE_RG }}
+          storage-account: ${{ vars.TF_SA_NAME }}
+          container: ${{ vars.CONTAINER_NAME }}
+          state-key: ${{ inputs.state-key }}
+          location: ${{ vars.PRIMARY_LOCATION }}
+          tf-dir: ${{ inputs.tf-dir }}
+          require-role: Reader,Owner,User Access Administrator
+      - name: Plan
+        working-directory: ${{ inputs.tf-dir }}
+        run: |
+          varfile=""; [ -f env/prod.tfvars ] && varfile="-var-file=env/prod.tfvars"
+          terraform plan -input=false -no-color $varfile -out=tfplan
+          { echo '## ${{ inputs.label }} — plan'; echo '```'; terraform show -no-color tfplan | tail -c 50000; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Stash plan
+        working-directory: ${{ inputs.tf-dir }}
+        run: az storage blob upload --auth-mode key --account-name ${{ vars.TF_SA_NAME }} -c ${{ vars.CONTAINER_NAME }} -n plans/${{ github.run_id }}/${{ inputs.label }}.tfplan -f tfplan --overwrite
+
+  mutate: # apply or destroy — always behind the environment gate
+    if: inputs.mode != 'plan'
+    runs-on: ubuntu-latest
+    environment: alz
+    env:
+      ARM_CLIENT_ID: ${{ secrets.AZURE_APPLY_CLIENT_ID }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/tf-setup
+        with:
+          client-id: ${{ secrets.AZURE_APPLY_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          state-rg: ${{ vars.STATE_RG }}
+          storage-account: ${{ vars.TF_SA_NAME }}
+          container: ${{ vars.CONTAINER_NAME }}
+          state-key: ${{ inputs.state-key }}
+          location: ${{ vars.PRIMARY_LOCATION }}
+          tf-dir: ${{ inputs.tf-dir }}
+          # Default Owner; customer tenants that refuse Owner set repo var
+          # APPLY_REQUIRE_ROLE (e.g. 'Contributor') — see README 'Supported
+          # scenarios' for the role combo that must accompany it.
+          require-role: ${{ vars.APPLY_REQUIRE_ROLE || 'Owner' }}
+      - name: Fetch plan
+        if: inputs.mode == 'apply'
+        working-directory: ${{ inputs.tf-dir }}
+        run: az storage blob download --auth-mode key --account-name ${{ vars.TF_SA_NAME }} -c ${{ vars.CONTAINER_NAME }} -n plans/${{ github.run_id }}/${{ inputs.label }}.tfplan -f tfplan
+      - name: Apply
+        if: inputs.mode == 'apply'
+        working-directory: ${{ inputs.tf-dir }}
+        run: terraform apply -input=false tfplan
+      - name: Delete plan blob
+        if: always() && inputs.mode == 'apply'
+        run: az storage blob delete --auth-mode key --account-name ${{ vars.TF_SA_NAME }} -c ${{ vars.CONTAINER_NAME }} -n plans/${{ github.run_id }}/${{ inputs.label }}.tfplan
+      - name: Destroy
+        if: inputs.mode == 'destroy'
+        working-directory: ${{ inputs.tf-dir }}
+        run: |
+          varfile=""; [ -f env/prod.tfvars ] && varfile="-var-file=env/prod.tfvars"
+          terraform destroy -input=false -auto-approve $varfile

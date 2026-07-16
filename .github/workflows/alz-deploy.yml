@@ -1,0 +1,116 @@
+name: ALZ multistage deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      include_connectivity:
+        description: "Also deploy stage 30 (hub networking)"
+        required: false
+        type: boolean
+        default: false
+      include_workload:
+        description: "Also deploy the sample workload (script --include-workload)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  id-token: write
+  contents: read
+
+# Two identities (least privilege), used by the shared _tf-stage.yml runner:
+#   AZURE_PLAN_CLIENT_ID  — Reader at root '/' + Contributor on the state RG; federated to the repo
+#   AZURE_APPLY_CLIENT_ID — Owner at root '/'; federated ONLY to the 'alz' environment,
+#                           so the approval gate is the sole path to write credentials
+
+jobs:
+  # ---- Stage 0: can we even do this? --------------------------------------
+  # Runs as the APPLY identity (environment gate) — the verdict must be about
+  # the identity that will actually mutate the tenant.
+  preflight:
+    if: vars.DEPLOYMENTS_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    environment: alz
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Azure login
+        uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_APPLY_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Greenfield ALZ readiness
+        env:
+          # Both optional repo variables; scripts default to Owner/UAA and 'alz'
+          REQUIRED_ROOT_ROLES: ${{ vars.APPLY_REQUIRE_ROLE }}
+        run: |
+          bash checks/alz-preflight.sh | tee alz-check.log
+          { echo "## ALZ readiness"; echo '```'; cat alz-check.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      # Same check/create the local drivers run. Creation only happens when the
+      # optional BILLING_SCOPE secret is set (and the identity has billing rights);
+      # otherwise missing subs are reported and stages use the tfvars values.
+      - name: Platform subscriptions
+        env:
+          BILLING_SCOPE: ${{ secrets.BILLING_SCOPE }}
+          SUB_PREFIX: ${{ vars.SUB_PREFIX }} # pre-created subs with other names: set this, or put IDs in stage tfvars
+        run: |
+          bash checks/alz-subscriptions.sh | tee subs.log
+          { echo "## Platform subscriptions"; echo '```'; cat subs.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---- Stages, same order as scripts/deploy: 10 management -> 20 core ->
+  # 30 connectivity? -> workload?  Management goes FIRST so the Log Analytics
+  # workspace exists before core's policies reference it (no two-pass dance).
+  management_plan:
+    needs: preflight
+    uses: ./.github/workflows/_tf-stage.yml
+    secrets: inherit
+    with: { tf-dir: stages/10_management, state-key: alz.management.tfstate, label: management, mode: plan }
+
+  management_apply:
+    needs: management_plan
+    uses: ./.github/workflows/_tf-stage.yml
+    secrets: inherit
+    with: { tf-dir: stages/10_management, state-key: alz.management.tfstate, label: management, mode: apply }
+
+  core_plan:
+    needs: management_apply
+    uses: ./.github/workflows/_tf-stage.yml
+    secrets: inherit
+    with: { tf-dir: stages/20_core, state-key: alz.core.tfstate, label: core, mode: plan }
+
+  core_apply:
+    needs: core_plan
+    uses: ./.github/workflows/_tf-stage.yml
+    secrets: inherit
+    with: { tf-dir: stages/20_core, state-key: alz.core.tfstate, label: core, mode: apply }
+
+  connectivity_plan:
+    if: inputs.include_connectivity
+    needs: core_apply
+    uses: ./.github/workflows/_tf-stage.yml
+    secrets: inherit
+    with: { tf-dir: stages/30_connectivity, state-key: alz.connectivity.tfstate, label: connectivity, mode: plan }
+
+  connectivity_apply:
+    if: inputs.include_connectivity
+    needs: connectivity_plan
+    uses: ./.github/workflows/_tf-stage.yml
+    secrets: inherit
+    with: { tf-dir: stages/30_connectivity, state-key: alz.connectivity.tfstate, label: connectivity, mode: apply }
+
+  workload_plan:
+    if: always() && inputs.include_workload && needs.core_apply.result == 'success' && (needs.connectivity_apply.result == 'success' || needs.connectivity_apply.result == 'skipped')
+    needs: [core_apply, connectivity_apply]
+    uses: ./.github/workflows/_tf-stage.yml
+    secrets: inherit
+    with: { tf-dir: workloads/e2e, state-key: alz.workload-e2e.tfstate, label: workload-e2e, mode: plan }
+
+  workload_apply:
+    if: always() && inputs.include_workload && needs.workload_plan.result == 'success'
+    needs: workload_plan
+    uses: ./.github/workflows/_tf-stage.yml
+    secrets: inherit
+    with: { tf-dir: workloads/e2e, state-key: alz.workload-e2e.tfstate, label: workload-e2e, mode: apply }
